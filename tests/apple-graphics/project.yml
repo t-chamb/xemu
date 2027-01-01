@@ -1,0 +1,39 @@
+name: FrameLab
+options:
+  deploymentTarget:
+    iOS: "26.0"
+targets:
+  FrameLab:
+    type: application
+    platform: iOS
+    sources:
+      - path: FrameLab.m
+      - path: ../../hw/xbox/nv2a/pgraph/swizzle.c
+      - path: ../../hw/xbox/nv2a/pgraph/vk/frame-interp-macos.m
+        compilerFlags: "-fno-objc-arc"
+      - path: ../../hw/xbox/nv2a/pgraph/vk/texrep-ane-macos.m
+        compilerFlags: "-fno-objc-arc"
+      - path: ../../util/miniz/miniz.c
+        compilerFlags: "-Wno-comma -Wno-strict-prototypes"
+    settings:
+      base:
+        "OTHER_LDFLAGS[sdk=iphoneos*]": "$(inherited) -framework MetalFX"
+        PRODUCT_BUNDLE_IDENTIFIER: org.xemu.FrameLab
+        TARGETED_DEVICE_FAMILY: "1,2"
+        HEADER_SEARCH_PATHS: ["$(SRCROOT)/../..", "$(SRCROOT)/../../hw/xbox/nv2a/pgraph/vk"]
+        GCC_PREPROCESSOR_DEFINITIONS: ["$(inherited)", MINIZ_NO_ARCHIVE_APIS, MINIZ_NO_ZLIB_COMPATIBLE_NAMES]
+        CLANG_ENABLE_OBJC_ARC: YES
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Frame Lab
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown"
+    dependencies:
+      - sdk: Accelerate.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: IOSurface.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: UIKit.framework
