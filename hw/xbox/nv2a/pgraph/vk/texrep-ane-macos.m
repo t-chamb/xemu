@@ -27,7 +27,8 @@
 
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VTFrameProcessor.h>
-#if __has_include(<VideoToolbox/VTFrameProcessor_SuperResolutionScaler.h>)
+#if !TARGET_OS_SIMULATOR && \
+    __has_include(<VideoToolbox/VTFrameProcessor_SuperResolutionScaler.h>)
 #import <VideoToolbox/VTFrameProcessor_SuperResolutionScaler.h>
 #define HAVE_VT_SUPER_RESOLUTION 1
 #endif
@@ -35,13 +36,27 @@
 #import <Accelerate/Accelerate.h>
 #include <stdatomic.h>
 
+#include <inttypes.h>
+#if TARGET_OS_OSX
 #include "qemu/osdep.h"
+#endif
 #include "util/miniz/miniz.h"
 
 #include "texrep-ane-macos.h"
 
+/* The renderer supplies GLib allocations on macOS. iOS clients can
+ * submit malloc-backed image data without linking the QEMU front end. */
+static void release_pixels(uint8_t *pixels)
+{
+#if TARGET_OS_OSX
+    g_free(pixels);
+#else
+    free(pixels);
+#endif
+}
+
 #if !defined(HAVE_VT_SUPER_RESOLUTION)
-/* SDK too old for VTSuperResolutionScaler (macOS 26+): compile stubs so
+/* Simulator or SDK without VTSuperResolutionScaler. Compile stubs so
  * the feature reports unavailable instead of breaking the build. */
 bool texrep_ane_available(void)
 {
@@ -55,7 +70,7 @@ bool texrep_ane_submit(uint64_t content_hash, uint8_t *rgba, int width,
     (void)width;
     (void)height;
     (void)png_path;
-    g_free(rgba);
+    release_pixels(rgba);
     return false;
 }
 
@@ -71,7 +86,7 @@ typedef struct AneJob {
     uint64_t hash;
     uint8_t *rgba;
     int width, height;
-    char *png_path;
+    NSString *png_path;
 } AneJob;
 
 static struct {
@@ -88,7 +103,7 @@ static struct {
 
 bool texrep_ane_available(void)
 {
-    if (@available(macOS 26.0, *)) {
+    if (@available(macOS 26.0, iOS 26.0, *)) {
         if (!g_ane.checked) {
             g_ane.checked = true;
             g_ane.available =
@@ -132,7 +147,7 @@ static void fill_input(CVPixelBufferRef pb, const uint8_t *rgba, int width,
     CVPixelBufferUnlockBaseAddress(pb, 0);
 }
 
-API_AVAILABLE(macos(26.0))
+API_AVAILABLE(macos(26.0), ios(26.0))
 static VTFrameProcessor *session_for_size(int width, int height)
 {
     NSString *key = [NSString stringWithFormat:@"%dx%d", width, height];
@@ -209,8 +224,8 @@ static bool verify_stats(const uint8_t *src, size_t src_px,
     return true;
 }
 
-API_AVAILABLE(macos(26.0))
-static void process_job(AneJob *job)
+API_AVAILABLE(macos(26.0), ios(26.0))
+static void process_job(const AneJob *job)
 {
     int w = job->width, h = job->height;
     int ow = w * ANE_SCALE, oh = h * ANE_SCALE;
@@ -257,8 +272,10 @@ static void process_job(AneJob *job)
 
     if (ok) {
         /* Upscale alpha separately with vImage (Lanczos). */
-        g_autofree uint8_t *alpha_src = g_malloc((size_t)w * h);
-        g_autofree uint8_t *alpha_dst = g_malloc((size_t)ow * oh);
+        uint8_t *alpha_src =
+            [NSMutableData dataWithLength:(size_t)w * h].mutableBytes;
+        uint8_t *alpha_dst =
+            [NSMutableData dataWithLength:(size_t)ow * oh].mutableBytes;
         for (size_t i = 0; i < (size_t)w * h; i++) {
             alpha_src[i] = job->rgba[i * 4 + 3];
         }
@@ -268,7 +285,8 @@ static void process_job(AneJob *job)
                                  (vImagePixelCount)ow, (size_t)ow };
         vImageScale_Planar8(&va_src, &va_dst, NULL, kvImageNoFlags);
 
-        g_autofree uint8_t *out = g_malloc((size_t)ow * oh * 4);
+        uint8_t *out =
+            [NSMutableData dataWithLength:(size_t)ow * oh * 4].mutableBytes;
         CVPixelBufferLockBaseAddress(dst, kCVPixelBufferLock_ReadOnly);
         const uint8_t *base = CVPixelBufferGetBaseAddress(dst);
         size_t stride = CVPixelBufferGetBytesPerRow(dst);
@@ -289,7 +307,10 @@ static void process_job(AneJob *job)
             void *png = tdefl_write_image_to_png_file_in_memory_ex(
                 out, ow, oh, 4, &png_size, MZ_DEFAULT_LEVEL, MZ_FALSE);
             if (png) {
-                if (g_file_set_contents(job->png_path, png, png_size, NULL)) {
+                NSData *data = [NSData dataWithBytesNoCopy:png
+                                                    length:png_size
+                                              freeWhenDone:NO];
+                if ([data writeToFile:job->png_path atomically:YES]) {
                     texrep_ane_mark_ready(job->hash);
                     g_ane.done++;
                     if (g_ane.done == 1 || g_ane.done % 50 == 0) {
@@ -315,7 +336,7 @@ bool texrep_ane_submit(uint64_t content_hash, uint8_t *rgba, int width,
 {
     if (!texrep_ane_available() || atomic_load(&g_ane.shutting_down) ||
         atomic_load(&g_ane.pending) >= ANE_MAX_PENDING) {
-        g_free(rgba);
+        release_pixels(rgba);
         return false;
     }
 
@@ -326,12 +347,12 @@ bool texrep_ane_submit(uint64_t content_hash, uint8_t *rgba, int width,
         g_ane.sessions = [[NSMutableDictionary alloc] init];
     }
 
-    AneJob *job = g_malloc0(sizeof(*job));
-    job->hash = content_hash;
-    job->rgba = rgba;
-    job->width = width;
-    job->height = height;
-    job->png_path = g_strdup(png_path);
+    NSString *path = [[NSString alloc] initWithUTF8String:png_path];
+    if (!path) {
+        release_pixels(rgba);
+        return false;
+    }
+    AneJob job = { content_hash, rgba, width, height, path };
 
     atomic_fetch_add(&g_ane.pending, 1);
     dispatch_async(g_ane.queue, ^{
@@ -339,13 +360,12 @@ bool texrep_ane_submit(uint64_t content_hash, uint8_t *rgba, int width,
             if (atomic_load(&g_ane.shutting_down)) {
                 /* Abandoned at shutdown; no re-offer will come, and the
                  * next session's fresh enqueued table re-offers anyway. */
-            } else if (@available(macOS 26.0, *)) {
-                process_job(job);
+            } else if (@available(macOS 26.0, iOS 26.0, *)) {
+                process_job(&job);
             }
         }
-        g_free(job->rgba);
-        g_free(job->png_path);
-        g_free(job);
+        release_pixels(job.rgba);
+        [job.png_path release];
         atomic_fetch_sub(&g_ane.pending, 1);
     });
     return true;
@@ -362,7 +382,7 @@ void texrep_ane_finalize(void)
         dispatch_release(g_ane.queue);
         g_ane.queue = nil;
     }
-    if (@available(macOS 26.0, *)) {
+    if (@available(macOS 26.0, iOS 26.0, *)) {
         for (NSString *key in g_ane.sessions) {
             [(VTFrameProcessor *)g_ane.sessions[key] endSession];
         }

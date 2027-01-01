@@ -1,5 +1,5 @@
 /*
- * Frame interpolation for macOS via VideoToolbox or MetalFX
+ * Frame interpolation for macOS and iOS via VideoToolbox or MetalFX
  *
  * Copyright (c) 2025 xemu contributors
  *

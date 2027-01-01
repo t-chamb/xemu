@@ -33,11 +33,11 @@ extern "C" {
 #endif
 
 /* True when the super-resolution scaler exists on this system (Apple
- * Silicon, macOS 26+) and its model assets are usable. */
+ * Silicon, macOS 26+ or iOS 26+). Model assets may still need to load. */
 bool texrep_ane_available(void);
 
 /* Queue one texture for background upscaling. Takes ownership of rgba
- * (g_malloc'd, width*height*4, straight-alpha canonical RGBA) on both
+ * (g_malloc on Mac, malloc on iOS, width*height*4, straight-alpha canonical RGBA) on both
  * outcomes. png_path is copied. Returns false when the job is rejected
  * (queue saturated) so the caller can leave the texture eligible for a
  * later re-offer. On success the worker writes png_path and calls

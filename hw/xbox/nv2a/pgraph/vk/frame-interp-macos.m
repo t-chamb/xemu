@@ -1,5 +1,5 @@
 /*
- * Frame interpolation for macOS via VideoToolbox or MetalFX.
+ * Frame interpolation for macOS and iOS via VideoToolbox or MetalFX.
  *
  * A serial worker generates midpoints from a ring of captured real frames.
  * Double-buffered output ensures tear-free reads.
@@ -24,7 +24,7 @@
 #import <VideoToolbox/VTFrameProcessor.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
-#import <IOSurface/IOSurface.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <Accelerate/Accelerate.h>
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
 #import <Metal/Metal.h>
@@ -146,6 +146,7 @@ static bool g_prefer_metalfx;
  * leaving interpolation silently dead with the hold latency applied. */
 static int g_last_init_w, g_last_init_h;
 
+#if !TARGET_OS_SIMULATOR
 /* worker queue thread: record inference wall time. */
 static void adapt_note_sample(double ms)
 {
@@ -154,6 +155,8 @@ static void adapt_note_sample(double ms)
     atomic_store(&g_adapt.ema_us,
                  prev == 0 ? cur : prev + (cur - prev) / 5);
 }
+
+#endif
 
 /* Render thread: record whether the previous pair's midpoint was ready in
  * time to be consumed (miss = it went stale), and move the rung. */
@@ -222,6 +225,7 @@ static CVPixelBufferRef create_iosurface_pixel_buffer(int width, int height)
         (NSString *)kCVPixelBufferHeightKey: @(height),
         (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
         (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
     };
 
     CVPixelBufferRef buffer = NULL;
@@ -254,7 +258,7 @@ static bool metal_supported(void)
     static dispatch_once_t once;
     static bool supported;
     dispatch_once(&once, ^{
-        if (@available(macOS 26.0, *)) {
+        if (@available(macOS 26.0, iOS 26.0, *)) {
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             supported = device && [MTLFXFrameInterpolatorDescriptor supportsDevice:device];
             [device release];
@@ -304,7 +308,7 @@ static bool metal_finish(id<MTLCommandBuffer> cmd)
     return true;
 }
 
-static bool start_metal(void) API_AVAILABLE(macos(26.0))
+static bool start_metal(void) API_AVAILABLE(macos(26.0), ios(26.0))
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     metal.queue = [device newCommandQueue];
@@ -377,7 +381,7 @@ static bool start_metal(void) API_AVAILABLE(macos(26.0))
 
 static bool metal_process(int prev, int curr, int dest, uint64_t delta_ns,
                           bool reset)
-    API_AVAILABLE(macos(26.0))
+    API_AVAILABLE(macos(26.0), ios(26.0))
 {
     id<MTLFXFrameInterpolator> fx = metal.interpolator;
     fx.prevColorTexture = metal.inputs[prev];
@@ -389,7 +393,7 @@ static bool metal_process(int prev, int curr, int dest, uint64_t delta_ns,
         return false;
     }
     [fx encodeToCommandBuffer:cmd];
-    // MetalFX requires a private output. GL presents the shared IOSurface.
+    // MetalFX requires a private output. Present the shared IOSurface.
     id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
     if (!blit) {
         return false;
@@ -410,8 +414,14 @@ bool frame_interp_is_available(bool prefer_metalfx)
     if (prefer_metalfx && metal_supported()) {
         return true;
     }
-    if (@available(macOS 15.4, *)) {
+    if (@available(macOS 15.4, iOS 26.0, *)) {
+#if TARGET_OS_SIMULATOR
+        return false;
+#elif TARGET_OS_IOS || __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+        return [VTFrameRateConversionConfiguration isSupported];
+#else
         return [VTFrameRateConversionConfiguration processorSupported];
+#endif
     }
     return false;
 }
@@ -437,8 +447,9 @@ static void destroy_session(void);
 
 static bool start_vt(void)
 {
-    if (@available(macOS 15.4, *)) {
-        if (![VTFrameRateConversionConfiguration processorSupported]) {
+#if !TARGET_OS_SIMULATOR
+    if (@available(macOS 15.4, iOS 26.0, *)) {
+        if (!frame_interp_is_available(false)) {
             return false;
         }
         // Create frame rate conversion configuration
@@ -473,6 +484,7 @@ static bool start_vt(void)
         }
         return true;
     }
+#endif
     return false;
 }
 
@@ -495,7 +507,7 @@ static bool init_session(int width, int height)
         return false;
     }
 
-    if (@available(macOS 15.4, *)) {
+    if (@available(macOS 15.4, iOS 26.0, *)) {
         g_interp.src_width = width;
         g_interp.src_height = height;
 
@@ -528,7 +540,7 @@ static bool init_session(int width, int height)
         }
 
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
-        if (@available(macOS 26.0, *)) {
+        if (@available(macOS 26.0, iOS 26.0, *)) {
             if (g_prefer_metalfx && metal_supported()) {
                 g_interp.using_metal = start_metal();
                 if (!g_interp.using_metal) {
@@ -573,7 +585,7 @@ static void destroy_session(void)
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
     destroy_metal();
 #endif
-    if (@available(macOS 15.4, *)) {
+    if (@available(macOS 15.4, iOS 26.0, *)) {
         if (g_interp.processor) {
             [(VTFrameProcessor *)g_interp.processor endSession];
             [(VTFrameProcessor *)g_interp.processor release];
@@ -624,13 +636,14 @@ void frame_interp_finalize(void)
 static void process_pair(int prev_idx, int curr_idx, int fc)
 {
     @autoreleasepool {
-    if (@available(macOS 15.4, *)) {
+    if (@available(macOS 15.4, iOS 26.0, *)) {
+#if !TARGET_OS_SIMULATOR
         // Write to the buffer NOT currently being displayed
         int ready = atomic_load(&g_interp.ready_state);
         int write_idx = (ready >= 0 && (ready & 1) == 0) ? 1 : 0;
 
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
-        if (@available(macOS 26.0, *)) {
+        if (@available(macOS 26.0, iOS 26.0, *)) {
             if (g_interp.using_metal) {
                 uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 uint64_t delta = g_interp.capture_ns[curr_idx] -
@@ -719,6 +732,7 @@ static void process_pair(int prev_idx, int curr_idx, int fc)
             // Atomically publish the new result with its frame count
             atomic_store(&g_interp.ready_state, (fc << 1) | write_idx);
         }
+#endif
     }
     } // @autoreleasepool
 }
