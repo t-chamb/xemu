@@ -1,11 +1,7 @@
 /*
- * Frame Interpolation for macOS via VideoToolbox VTFrameProcessor
+ * Frame interpolation for macOS via VideoToolbox or MetalFX.
  *
- * Uses VTFrameRateConversion to generate synthetic intermediate frames
- * between real 30fps game frames, producing smooth 60fps output.
- *
- * All heavy work (vImageScale + VTFrameProcessor) runs asynchronously on a
- * GCD serial queue. The render loop never blocks on frame interpolation.
+ * A serial worker generates midpoints from a ring of captured real frames.
  * Double-buffered output ensures tear-free reads.
  *
  * Copyright (c) 2025 xemu contributors
@@ -30,14 +26,17 @@
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurface.h>
 #import <Accelerate/Accelerate.h>
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
+#endif
 #include <stdatomic.h>
 
 #include "frame-interp-macos.h"
 
-// Ring of recent real frames. Three slots so the synchronous push-time
-// copy never writes a slot the (at most one frame behind, coalesced)
-// async VT job may still be reading.
-#define RING_SIZE 3
+// The serial worker may hold two frames for several input periods.
+// Keep two more slots for the latest real frame and the next upload.
+#define RING_SIZE 4
 
 /* Interpolation resolution adapts at runtime. Two caps apply on top of the
  * source dimensions:
@@ -72,7 +71,7 @@ static struct {
     _Atomic int perf_idx;            /* ladder index; render thread writes */
     _Atomic int display_w;           /* last known drawable size */
     _Atomic int display_h;
-    _Atomic int ema_us;              /* inference EMA, written on VT queue */
+    _Atomic int ema_us;              /* inference EMA, written on worker queue */
     double miss_ema;                 /* render thread only */
     int samples;                     /* render thread only */
     _Atomic bool pinned;             /* UI pinned a rung; stop adapting */
@@ -112,7 +111,7 @@ static void compute_interp_dims(int src_w, int src_h, int *out_w, int *out_h)
 
 static struct {
     bool initialized;
-    bool available;
+    atomic_bool using_metal;
     int src_width;   // source IOSurface dimensions
     int src_height;
     int width;       // interpolation dimensions (may be smaller than source)
@@ -123,7 +122,11 @@ static struct {
     id config;    // VTFrameRateConversionConfiguration * (macOS 15.4+)
 
     CVPixelBufferRef ring[RING_SIZE];
-    atomic_int ring_head; // points to current (most recent) frame
+    uint64_t capture_ns[RING_SIZE];
+    int ring_head; // render thread only
+    atomic_uint reading; // bit mask of slots owned by the worker
+    int last_processed; // worker only
+    unsigned int consecutive_misses;
     atomic_int frame_count;
 
     // Double-buffered async output
@@ -136,14 +139,14 @@ static struct {
     dispatch_queue_t queue;    // serial queue for async processing
 } g_interp;
 
-static void do_vt_processing(int head, int fc);
+static bool g_prefer_metalfx;
 
 /* Dimensions of the most recent init attempt, so a failed adaptive
  * re-init (which tears the session down) can be retried instead of
  * leaving interpolation silently dead with the hold latency applied. */
 static int g_last_init_w, g_last_init_h;
 
-/* VT queue thread: record inference wall time. */
+/* worker queue thread: record inference wall time. */
 static void adapt_note_sample(double ms)
 {
     int prev = atomic_load(&g_adapt.ema_us);
@@ -157,6 +160,21 @@ static void adapt_note_sample(double ms)
 static void adapt_note_consumption(bool miss)
 {
     if (atomic_load(&g_adapt.pinned)) {
+        /* Ultra is a ceiling. If an entire second at 30 Hz produces no
+         * usable midpoints, retry at High until the user changes presets.
+         * Do not change the guest resolution or the saved preference. */
+        int idx = atomic_load(&g_adapt.perf_idx);
+        if (adapt_ladder[idx] == 2560 &&
+            MAX(g_interp.width, g_interp.height) > adapt_ladder[idx - 1]) {
+            g_interp.consecutive_misses =
+                miss ? g_interp.consecutive_misses + 1 : 0;
+            if (g_interp.consecutive_misses == 30) {
+                atomic_store(&g_adapt.perf_idx, idx - 1);
+                fprintf(stderr, "[frame-interp] Ultra missed 30 consecutive "
+                        "midpoints, reducing interpolation cap to %d\n",
+                        adapt_ladder[idx - 1]);
+            }
+        }
         return;
     }
     g_adapt.miss_ema += 0.1 * ((miss ? 1.0 : 0.0) - g_adapt.miss_ema);
@@ -221,48 +239,213 @@ static CVPixelBufferRef create_iosurface_pixel_buffer(int width, int height)
     return buffer;
 }
 
-bool frame_interp_is_available(void)
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+/* The ring owns the backing IOSurfaces. Only the serial worker submits
+ * commands, and it waits for the final blit before publishing the slot. */
+static struct {
+    id<MTLCommandQueue> queue;
+    id interpolator;
+    id<MTLTexture> inputs[RING_SIZE];
+    id<MTLTexture> outputs[2];
+} metal;
+
+static bool metal_supported(void)
 {
+    static dispatch_once_t once;
+    static bool supported;
+    dispatch_once(&once, ^{
+        if (@available(macOS 26.0, *)) {
+            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+            supported = device && [MTLFXFrameInterpolatorDescriptor supportsDevice:device];
+            [device release];
+        }
+    });
+    return supported;
+}
+
+static void destroy_metal(void)
+{
+    [metal.interpolator release];
+    [metal.queue release];
+    for (int i = 0; i < RING_SIZE; i++) {
+        [metal.inputs[i] release];
+    }
+    for (int i = 0; i < 2; i++) {
+        [metal.outputs[i] release];
+    }
+    memset(&metal, 0, sizeof(metal));
+}
+
+static id<MTLTexture> new_texture(MTLPixelFormat format, MTLTextureUsage usage,
+                                  CVPixelBufferRef buffer)
+{
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:format width:g_interp.width
+                                   height:g_interp.height mipmapped:NO];
+    desc.usage = usage;
+    if (buffer) {
+        desc.storageMode = MTLStorageModeShared;
+        return [metal.queue.device newTextureWithDescriptor:desc
+            iosurface:CVPixelBufferGetIOSurface(buffer) plane:0];
+    }
+    desc.storageMode = MTLStorageModePrivate;
+    return [metal.queue.device newTextureWithDescriptor:desc];
+}
+
+static bool metal_finish(id<MTLCommandBuffer> cmd)
+{
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "[frame-interp] MetalFX command failed: %s\n",
+                cmd.error.localizedDescription.UTF8String ?: "no command buffer");
+        return false;
+    }
+    return true;
+}
+
+static bool start_metal(void) API_AVAILABLE(macos(26.0))
+{
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    metal.queue = [device newCommandQueue];
+    [device release];
+    if (!metal.queue) {
+        return false;
+    }
+    MTLFXFrameInterpolatorDescriptor *desc =
+        [[[MTLFXFrameInterpolatorDescriptor alloc] init] autorelease];
+    desc.inputWidth = desc.outputWidth = g_interp.width;
+    desc.inputHeight = desc.outputHeight = g_interp.height;
+    desc.colorTextureFormat = desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+    desc.uiTextureFormat = MTLPixelFormatBGRA8Unorm;
+    desc.motionTextureFormat = MTLPixelFormatRG16Float;
+    desc.depthTextureFormat = MTLPixelFormatDepth32Float;
+    id<MTLFXFrameInterpolator> fx =
+        [desc newFrameInterpolatorWithDevice:metal.queue.device];
+    metal.interpolator = fx;
+    if (!fx) {
+        return false;
+    }
+    for (int i = 0; i < RING_SIZE; i++) {
+        metal.inputs[i] = new_texture(desc.colorTextureFormat, fx.colorTextureUsage,
+                                      g_interp.ring[i]);
+        if (!metal.inputs[i]) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        metal.outputs[i] = new_texture(desc.outputTextureFormat, MTLTextureUsageUnknown,
+                                       g_interp.interp_output[i]);
+        if (!metal.outputs[i]) {
+            return false;
+        }
+    }
+
+    // The composited guest framebuffer provides neither vectors nor depth.
+    // Give MetalFX zero motion and a constant far background for every pair.
+    fx.depthReversed = NO;
+    fx.nearPlane = 0.1f;
+    fx.farPlane = 100.0f;
+    fx.fieldOfView = 60.0f;
+    fx.aspectRatio = (float)g_interp.width / g_interp.height;
+    fx.motionVectorScaleX = fx.motionVectorScaleY = 1.0f;
+    fx.motionTexture = [new_texture(desc.motionTextureFormat,
+        fx.motionTextureUsage | MTLTextureUsageRenderTarget, NULL) autorelease];
+    fx.depthTexture = [new_texture(desc.depthTextureFormat,
+        fx.depthTextureUsage | MTLTextureUsageRenderTarget, NULL) autorelease];
+    fx.outputTexture = [new_texture(desc.outputTextureFormat,
+        fx.outputTextureUsage, NULL) autorelease];
+    if (!fx.motionTexture || !fx.depthTexture || !fx.outputTexture) {
+        return false;
+    }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = fx.motionTexture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.depthAttachment.texture = fx.depthTexture;
+    pass.depthAttachment.loadAction = MTLLoadActionClear;
+    pass.depthAttachment.storeAction = MTLStoreActionStore;
+    pass.depthAttachment.clearDepth = 0.95;
+    id<MTLCommandBuffer> cmd = [metal.queue commandBuffer];
+    id<MTLRenderCommandEncoder> encoder = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) {
+        return false;
+    }
+    [encoder endEncoding];
+    return metal_finish(cmd);
+}
+
+static bool metal_process(int prev, int curr, int dest, uint64_t delta_ns,
+                          bool reset)
+    API_AVAILABLE(macos(26.0))
+{
+    id<MTLFXFrameInterpolator> fx = metal.interpolator;
+    fx.prevColorTexture = metal.inputs[prev];
+    fx.colorTexture = metal.inputs[curr];
+    fx.deltaTime = reset ? 1.0f / 30 : delta_ns / 1e9f;
+    fx.shouldResetHistory = reset;
+    id<MTLCommandBuffer> cmd = [metal.queue commandBuffer];
+    if (!cmd) {
+        return false;
+    }
+    [fx encodeToCommandBuffer:cmd];
+    // MetalFX requires a private output. GL presents the shared IOSurface.
+    id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+    if (!blit) {
+        return false;
+    }
+    [blit copyFromTexture:fx.outputTexture toTexture:metal.outputs[dest]];
+    [blit endEncoding];
+    return metal_finish(cmd);
+}
+#else
+static bool metal_supported(void)
+{
+    return false;
+}
+#endif
+
+bool frame_interp_is_available(bool prefer_metalfx)
+{
+    if (prefer_metalfx && metal_supported()) {
+        return true;
+    }
     if (@available(macOS 15.4, *)) {
         return [VTFrameRateConversionConfiguration processorSupported];
     }
     return false;
 }
 
-bool frame_interp_init(int width, int height)
+/* Only the render thread touches this handle. During a size change the
+ * background task owns the session, and the renderer uses real frames. */
+static dispatch_group_t g_resize;
+
+static bool resize_pending(dispatch_time_t timeout)
 {
-    // MRC: pool for the autoreleased literals created below; the render
-    // thread calling this has no pool of its own.
-    @autoreleasepool {
-    g_last_init_w = width;
-    g_last_init_h = height;
-    if (g_interp.initialized) {
-        frame_interp_finalize();
-    }
-
-    memset(&g_interp, 0, sizeof(g_interp));
-    atomic_store(&g_interp.ready_state, -1);
-
-    if (!frame_interp_is_available()) {
-        fprintf(stderr, "[frame-interp] VTFrameRateConversion not available\n");
+    if (!g_resize) {
         return false;
     }
+    if (dispatch_group_wait(g_resize, timeout) != 0) {
+        return true;
+    }
+    dispatch_release(g_resize);
+    g_resize = NULL;
+    return false;
+}
 
+static void destroy_session(void);
+
+static bool start_vt(void)
+{
     if (@available(macOS 15.4, *)) {
-        g_interp.src_width = width;
-        g_interp.src_height = height;
-
-        int interp_w, interp_h;
-        compute_interp_dims(width, height, &interp_w, &interp_h);
-        g_interp.width = interp_w;
-        g_interp.height = interp_h;
-        g_interp.needs_scale = (interp_w != width || interp_h != height);
-
+        if (![VTFrameRateConversionConfiguration processorSupported]) {
+            return false;
+        }
         // Create frame rate conversion configuration
         VTFrameRateConversionConfiguration *config =
             [[VTFrameRateConversionConfiguration alloc]
-                initWithFrameWidth:interp_w
-                       frameHeight:interp_h
+                initWithFrameWidth:g_interp.width
+                       frameHeight:g_interp.height
                 usePrecomputedFlow:NO
              qualityPrioritization:VTFrameRateConversionConfigurationQualityPrioritizationNormal
                           revision:VTFrameRateConversionConfigurationRevision1];
@@ -288,13 +471,46 @@ bool frame_interp_init(int width, int height)
             g_interp.config = nil;
             return false;
         }
+        return true;
+    }
+    return false;
+}
+
+static bool init_session(int width, int height)
+{
+    // MRC: pool for the autoreleased literals created below; the render
+    // thread calling this has no pool of its own.
+    @autoreleasepool {
+    g_last_init_w = width;
+    g_last_init_h = height;
+    if (g_interp.initialized) {
+        destroy_session();
+    }
+
+    memset(&g_interp, 0, sizeof(g_interp));
+    atomic_store(&g_interp.ready_state, -1);
+
+    if (!frame_interp_is_available(g_prefer_metalfx)) {
+        fprintf(stderr, "[frame-interp] VTFrameRateConversion not available\n");
+        return false;
+    }
+
+    if (@available(macOS 15.4, *)) {
+        g_interp.src_width = width;
+        g_interp.src_height = height;
+
+        int interp_w, interp_h;
+        compute_interp_dims(width, height, &interp_w, &interp_h);
+        g_interp.width = interp_w;
+        g_interp.height = interp_h;
+        g_interp.needs_scale = (interp_w != width || interp_h != height);
 
         // Allocate ring buffer CVPixelBuffers at interpolation resolution
         for (int i = 0; i < RING_SIZE; i++) {
             g_interp.ring[i] =
                 create_iosurface_pixel_buffer(interp_w, interp_h);
             if (!g_interp.ring[i]) {
-                frame_interp_finalize();
+                destroy_session();
                 return false;
             }
         }
@@ -304,11 +520,26 @@ bool frame_interp_init(int width, int height)
             g_interp.interp_output[i] =
                 create_iosurface_pixel_buffer(interp_w, interp_h);
             if (!g_interp.interp_output[i]) {
-                frame_interp_finalize();
+                destroy_session();
                 return false;
             }
             g_interp.interp_iosurface[i] =
                 CVPixelBufferGetIOSurface(g_interp.interp_output[i]);
+        }
+
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+        if (@available(macOS 26.0, *)) {
+            if (g_prefer_metalfx && metal_supported()) {
+                g_interp.using_metal = start_metal();
+                if (!g_interp.using_metal) {
+                    destroy_metal();
+                }
+            }
+        }
+#endif
+        if (!g_interp.using_metal && !start_vt()) {
+            destroy_session();
+            return false;
         }
 
         // Create serial dispatch queue for async processing
@@ -316,13 +547,13 @@ bool frame_interp_init(int width, int height)
             "org.xemu.frame-interp", DISPATCH_QUEUE_SERIAL);
 
         g_interp.initialized = true;
-        g_interp.available = true;
         atomic_store(&g_interp.frame_count, 0);
-        atomic_store(&g_interp.ring_head, 0);
+        atomic_init(&g_interp.reading, 0);
 
         fprintf(stderr,
-                "[frame-interp] session started: %dx%d source, %dx%d "
+                "[frame-interp] %s session started: %dx%d source, %dx%d "
                 "interpolation%s\n",
+                g_interp.using_metal ? "MetalFX" : "VideoToolbox",
                 width, height, interp_w, interp_h,
                 g_interp.needs_scale ? " (downscaled)" : "");
         return true;
@@ -332,13 +563,16 @@ bool frame_interp_init(int width, int height)
     } // @autoreleasepool
 }
 
-void frame_interp_finalize(void)
+static void destroy_session(void)
 {
     // Wait for any pending async work to complete
     if (g_interp.queue) {
         dispatch_sync(g_interp.queue, ^{});
     }
 
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+    destroy_metal();
+#endif
     if (@available(macOS 15.4, *)) {
         if (g_interp.processor) {
             [(VTFrameProcessor *)g_interp.processor endSession];
@@ -371,24 +605,61 @@ void frame_interp_finalize(void)
 
     atomic_store(&g_interp.ready_state, -1);
     g_interp.initialized = false;
-    g_interp.available = false;
 }
 
-// Interpolate the midpoint of the frame pair identified by the (head, fc)
-// snapshot captured at push time. Must be called from the dispatch queue;
-// the snapshot guarantees we only pair ring slots whose copies have
-// completed (the serial queue orders copies ahead of this call).
-static void do_vt_processing(int head, int fc)
+bool frame_interp_init(int width, int height, bool prefer_metalfx)
+{
+    resize_pending(DISPATCH_TIME_FOREVER);
+    g_prefer_metalfx = prefer_metalfx;
+    return init_session(width, height);
+}
+
+void frame_interp_finalize(void)
+{
+    resize_pending(DISPATCH_TIME_FOREVER);
+    destroy_session();
+}
+
+// Both input slots are reserved until this synchronous call returns.
+static void process_pair(int prev_idx, int curr_idx, int fc)
 {
     @autoreleasepool {
     if (@available(macOS 15.4, *)) {
-        int prev_idx = (head + RING_SIZE - 1) % RING_SIZE;
-        int curr_idx = head;
-
         // Write to the buffer NOT currently being displayed
         int ready = atomic_load(&g_interp.ready_state);
         int write_idx = (ready >= 0 && (ready & 1) == 0) ? 1 : 0;
 
+#if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
+        if (@available(macOS 26.0, *)) {
+            if (g_interp.using_metal) {
+                uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                uint64_t delta = g_interp.capture_ns[curr_idx] -
+                                 g_interp.capture_ns[prev_idx];
+                bool reset = g_interp.last_processed != fc - 1 ||
+                             delta > 250000000ull;
+                if (metal_process(prev_idx, curr_idx, write_idx, delta, reset)) {
+                    g_interp.last_processed = fc;
+                    adapt_note_sample((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) -
+                                       start) / 1e6);
+                    // On a history reset MetalFX may copy the current frame.
+                    if (!reset) {
+                        atomic_store(&g_interp.ready_state, (fc << 1) | write_idx);
+                    }
+                    return;
+                }
+                fprintf(stderr, "[frame-interp] MetalFX failed, trying VideoToolbox\n");
+                destroy_metal();
+                g_interp.using_metal = false;
+                g_interp.last_processed = 0;
+                if (!start_vt()) {
+                    return;
+                }
+            }
+        }
+#endif
+        if (!g_interp.processor) {
+            return;
+        }
         CMTime prev_time = CMTimeMake(fc - 1, 30);
         CMTime curr_time = CMTimeMake(fc, 30);
 
@@ -416,14 +687,19 @@ static void do_vt_processing(int head, int fc)
             return;
         }
 
+        // Coalescing may have skipped a pair. Invalidate VT's cached
+        // references when the previous submission was not adjacent.
+        VTFrameRateConversionParametersSubmissionMode mode =
+            g_interp.last_processed == 0 || g_interp.last_processed == fc - 1
+            ? VTFrameRateConversionParametersSubmissionModeSequential
+            : VTFrameRateConversionParametersSubmissionModeRandom;
         VTFrameRateConversionParameters *params =
             [[[VTFrameRateConversionParameters alloc]
                 initWithSourceFrame:src_frame
                           nextFrame:next_frame
                         opticalFlow:nil
                  interpolationPhase:@[@0.5]
-                     submissionMode:
-                      VTFrameRateConversionParametersSubmissionModeSequential
+                     submissionMode:mode
                   destinationFrames:@[dest_frame]] autorelease];
 
         if (!params) {
@@ -437,6 +713,7 @@ static void do_vt_processing(int head, int fc)
         BOOL ok = [processor processWithParameters:params
                                              error:&error];
         if (ok) {
+            g_interp.last_processed = fc;
             adapt_note_sample(
                 (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
             // Atomically publish the new result with its frame count
@@ -448,7 +725,7 @@ static void do_vt_processing(int head, int fc)
 
 bool frame_interp_get_size(int *width, int *height)
 {
-    if (!g_interp.initialized) {
+    if (resize_pending(DISPATCH_TIME_NOW) || !g_interp.initialized) {
         return false;
     }
     *width = g_interp.width;
@@ -514,9 +791,7 @@ void frame_interp_set_display_size(int width, int height)
     }
 }
 
-/* 0 pins nothing (adaptive); otherwise clamp the ladder to the largest rung
- * not exceeding max_dim and stop adapting. Called from the settings UI.
- */
+/* Auto adapts continuously. Ultra can step down after persistent misses. */
 void frame_interp_set_quality_cap(int max_dim)
 {
     static int applied = -1;
@@ -536,7 +811,7 @@ void frame_interp_set_quality_cap(int max_dim)
 
 void frame_interp_push_frame(IOSurfaceRef surface)
 {
-    if (!surface) {
+    if (!surface || resize_pending(DISPATCH_TIME_NOW)) {
         return;
     }
     if (!g_interp.initialized) {
@@ -549,15 +824,14 @@ void frame_interp_push_frame(IOSurfaceRef surface)
             return;
         }
         last_retry_ns = now;
-        if (!frame_interp_init(g_last_init_w, g_last_init_h)) {
+        if (!frame_interp_init(g_last_init_w, g_last_init_h, g_prefer_metalfx)) {
             return;
         }
     }
 
     // Re-init the session when the adaptive target (perf rung, display
     // size, or a UI-pinned cap) no longer matches the session dimensions.
-    // Rate-limited so a live window resize cannot thrash sessions; each
-    // re-init costs one pair of warm-up frames.
+    // Rate-limit live resize and keep model loading off the render thread.
     int want_w, want_h;
     compute_interp_dims(g_interp.src_width, g_interp.src_height, &want_w,
                         &want_h);
@@ -566,10 +840,13 @@ void frame_interp_push_frame(IOSurfaceRef surface)
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         if (now - last_reinit_ns > 1000000000ull) {
             last_reinit_ns = now;
-            if (!frame_interp_init(g_interp.src_width,
-                                   g_interp.src_height)) {
-                return;
-            }
+            int width = g_interp.src_width, height = g_interp.src_height;
+            g_resize = dispatch_group_create();
+            dispatch_group_async(g_resize,
+                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    init_session(width, height);
+                });
+            return;
         }
     }
 
@@ -581,24 +858,29 @@ void frame_interp_push_frame(IOSurfaceRef surface)
         adapt_note_consumption(state < 0 || (state >> 1) != fc_old);
     }
 
-    // Advance ring head and frame count atomically (main thread only)
-    int head = (atomic_load(&g_interp.ring_head) + 1) % RING_SIZE;
-    atomic_store(&g_interp.ring_head, head);
+    // Invalidate queued pairs before inspecting the worker's reservation.
+    // With sequentially consistent operations, either we see its slots
+    // or it sees the newer frame count and skips the stale job.
     int fc = atomic_fetch_add(&g_interp.frame_count, 1) + 1;
+    int prev = g_interp.ring_head;
+    unsigned int busy = atomic_load(&g_interp.reading) | (1u << prev);
+    int head = (prev + 1) % RING_SIZE;
+    while (busy & (1u << head)) {
+        head = (head + 1) % RING_SIZE;
+    }
+    g_interp.ring_head = head;
+    g_interp.capture_ns[head] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 
     // Copy the pixels NOW, while the caller still holds the display
     // surface between nv2a_get_framebuffer_surface and its release —
-    // a deferred copy could read a surface Vulkan has already
-    // overwritten with the next frame. ~1ms at 1280x960 on Apple
-    // Silicon. The 3-slot ring guarantees this write never lands in a
-    // slot the (at most one pair behind, coalesced) VT job still reads.
+    // a deferred copy could read a surface Vulkan has already overwritten.
     do_push_copy(surface, head);
 
     if (fc < 2) {
         return;
     }
 
-    // Only the ANE inference runs async. Capture head and fc by value —
+    // Only interpolation runs async. Capture head and fc by value —
     // the queue may run this block after further pushes have advanced
     // the live counters.
     dispatch_async(g_interp.queue, ^{
@@ -606,19 +888,25 @@ void frame_interp_push_frame(IOSurfaceRef surface)
             return;
         }
 
-        // Coalesce: if a newer frame has already been pushed, skip this
-        // pair — the newer push's block will interpolate the newer pair.
-        if (atomic_load(&g_interp.frame_count) != fc) {
-            return;
+        // Reserve before checking freshness, including when processing falls
+        // several frames behind. Only one block runs at a time.
+        atomic_store(&g_interp.reading, (1u << prev) | (1u << head));
+        if (atomic_load(&g_interp.frame_count) == fc) {
+            process_pair(prev, head, fc);
         }
-
-        do_vt_processing(head, fc);
+        atomic_store(&g_interp.reading, 0);
     });
+}
+
+bool frame_interp_uses_metalfx(void)
+{
+    return !resize_pending(DISPATCH_TIME_NOW) && g_interp.initialized &&
+           atomic_load(&g_interp.using_metal);
 }
 
 int frame_interp_frame_count(void)
 {
-    if (!g_interp.initialized) {
+    if (resize_pending(DISPATCH_TIME_NOW) || !g_interp.initialized) {
         return 0;
     }
     return atomic_load(&g_interp.frame_count);
@@ -626,7 +914,8 @@ int frame_interp_frame_count(void)
 
 IOSurfaceRef frame_interp_get_interpolated(int *out_fc)
 {
-    if (!g_interp.initialized || atomic_load(&g_interp.frame_count) < 2) {
+    if (resize_pending(DISPATCH_TIME_NOW) || !g_interp.initialized ||
+        atomic_load(&g_interp.frame_count) < 2) {
         return NULL;
     }
 

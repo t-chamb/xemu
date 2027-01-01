@@ -270,6 +270,9 @@ display:
     frame_interpolation:
       type: bool
       default: true
+    frame_interpolation_metalfx:
+      type: bool
+      default: false
     frame_interpolation_quality:
       type: enum
       values: [auto, low, medium, high, ultra]

@@ -88,6 +88,7 @@ bool use_vblank_timer_thread = true;
 #if defined(__APPLE__)
 static int g_last_frame_time = -1;
 static bool g_interp_initialized = false;
+static bool g_prefer_metalfx;
 static GLuint g_interp_gl_tex = 0;
 static GLuint g_interp_rect_tex = 0;
 static GLuint g_interp_read_fbo = 0;
@@ -109,6 +110,8 @@ static int g_mid_shown_fc = 0;
  * guest has stopped flipping (e.g. CPU blits to the VGA framebuffer) and
  * presentation must fall back to the normal per-tick sync path. */
 static int g_repeat_ticks = 0;
+static uint64_t g_last_real_ns;
+static uint64_t g_real_period_ns;
 /* Identity of the display IOSurface frames are pushed from; a change
  * means the display image was recreated (resolution/scale change). */
 static uint32_t g_last_surface_id = 0;
@@ -861,6 +864,7 @@ static void interp_display_reset(void)
         g_interp_initialized = false;
     }
     g_last_frame_time = -1;
+    g_last_real_ns = 0;
     g_mid_shown_fc = 0;
     g_hold_count = 0;
     g_repeat_ticks = 0;
@@ -1035,7 +1039,7 @@ static void gl_render_frame(struct xemu_console *scon)
 #if defined(__APPLE__)
     /*
      * Frame interpolation presentation. Real frames are held for one
-     * display tick so the ANE-computed midpoint of (previous, current)
+     * display tick so the computed midpoint of (previous, current)
      * can be shown between them; every presented frame then moves
      * strictly forward in time:
      *
@@ -1049,12 +1053,17 @@ static void gl_render_frame(struct xemu_console *scon)
     GLuint tex = 0;
     bool interp_enabled = g_config.display.window.frame_interpolation;
 
-    /* Tear down interpolation state when toggled off */
-    if (!interp_enabled && g_interp_initialized) {
+    bool prefer_metalfx = g_config.display.window.frame_interpolation_metalfx;
+    if (g_interp_initialized &&
+        (!interp_enabled || g_prefer_metalfx != prefer_metalfx)) {
         interp_display_reset();
     }
+    if (g_prefer_metalfx != prefer_metalfx) {
+        frame_interp_set_quality_cap(0);
+        g_prefer_metalfx = prefer_metalfx;
+    }
 
-    if (interp_enabled && frame_interp_is_available()) {
+    if (interp_enabled && frame_interp_is_available(prefer_metalfx)) {
         int drawable_w = 0, drawable_h = 0;
         SDL_GetWindowSizeInPixels(scon->real_window, &drawable_w, &drawable_h);
         frame_interp_set_display_size(drawable_w, drawable_h);
@@ -1090,6 +1099,17 @@ static void gl_render_frame(struct xemu_console *scon)
             assert(glGetError() == GL_NO_ERROR);
 
             g_repeat_ticks = 0;
+            uint64_t now = SDL_GetTicksNS();
+            uint64_t delta = now - g_last_real_ns;
+            if (!g_last_real_ns || delta > SDL_NS_PER_SECOND / 4) {
+                g_real_period_ns = SDL_NS_PER_SECOND / 30;
+            } else {
+                // Smooth jitter, but recover quickly when guest FPS rises.
+                uint64_t period = CLAMP(delta, SDL_NS_PER_SECOND / 30,
+                                        SDL_NS_PER_SECOND / 8);
+                g_real_period_ns = (period + g_real_period_ns) / 2;
+            }
+            g_last_real_ns = now;
 
             if (real_tex != 0) {
                 IOSurfaceRef display_surface = nv2a_get_display_iosurface();
@@ -1115,7 +1135,7 @@ static void gl_render_frame(struct xemu_console *scon)
                     g_last_surface_height = sh;
 
                     if (!g_interp_initialized) {
-                        if (frame_interp_init(sw, sh)) {
+                        if (frame_interp_init(sw, sh, prefer_metalfx)) {
                             g_interp_initialized = true;
                         }
                     }
@@ -1125,10 +1145,14 @@ static void gl_render_frame(struct xemu_console *scon)
                         /* Query before pushing so the freshness gate
                          * refers to the pair ending at the previous
                          * real frame. */
+                        bool metal = frame_interp_uses_metalfx();
+                        if (metal) {
+                            g_mid_shown_fc = 0;
+                        }
                         if (g_hold_count >= 2) {
                             int mid_fc = 0;
                             IOSurfaceRef mid =
-                                frame_interp_get_interpolated(&mid_fc);
+                                metal ? NULL : frame_interp_get_interpolated(&mid_fc);
                             if (mid && mid_fc != g_mid_shown_fc) {
                                 tex = interp_bind_surface(mid);
                                 if (tex != 0) {
@@ -1147,7 +1171,8 @@ static void gl_render_frame(struct xemu_console *scon)
                          * CPU scale on this thread. */
                         IOSurfaceRef push_surface = display_surface;
                         int iw = 0, ih = 0;
-                        if (frame_interp_get_size(&iw, &ih)) {
+                        if (frame_interp_get_size(&iw, &ih) &&
+                            (iw != sw || ih != sh)) {
                             nv2a_set_display_interp_size(iw, ih);
                             IOSurfaceRef small =
                                 nv2a_get_display_interp_iosurface();
@@ -1156,6 +1181,8 @@ static void gl_render_frame(struct xemu_console *scon)
                                 (int)IOSurfaceGetHeight(small) == ih) {
                                 push_surface = small;
                             }
+                        } else {
+                            nv2a_set_display_interp_size(0, 0);
                         }
                         frame_interp_push_frame(push_surface);
                     }
@@ -1174,12 +1201,46 @@ static void gl_render_frame(struct xemu_console *scon)
             g_last_frame_time = current_frame_time;
         } else if (g_interp_initialized && g_hold_count >= 2) {
             g_repeat_ticks++;
-            if (g_repeat_ticks > 4) {
+            uint64_t age = SDL_GetTicksNS() - g_last_real_ns;
+            uint64_t timeout = MAX(100 * SDL_NS_PER_MS, 2 * g_real_period_ns);
+            bool metal = frame_interp_uses_metalfx();
+            if (metal ? age > timeout : g_repeat_ticks > 4) {
                 /* The guest has stopped flipping (e.g. CPU blits to the
                  * VGA framebuffer). Stop substituting held frames so the
                  * per-tick sync below runs again — restoring the VGA
                  * fallback — and re-warm when flips resume. */
                 g_hold_count = 0;
+            } else if (metal) {
+                // Keep servicing the Vulkan display on repeat ticks. Skipping
+                // this sync throttles guest rendering during heavy scenes.
+                GLuint live = nv2a_get_framebuffer_surface();
+                did_get_surface = true;
+                IOSurfaceRef surface = live ? nv2a_get_display_iosurface() : NULL;
+                if (!surface || IOSurfaceGetID(surface) != g_last_surface_id) {
+                    interp_display_reset();
+                    tex = live;
+                } else {
+                    age = SDL_GetTicksNS() - g_last_real_ns;
+                    // A fast or unsynced display can redraw the same guest frame
+                    // many times. Hold the previous real image for half a period,
+                    // then keep the midpoint until the next real image is due.
+                    int fc = frame_interp_frame_count();
+                    if (age >= g_real_period_ns) {
+                        tex = g_hold_tex[g_hold_cur];
+                    } else {
+                        tex = g_hold_tex[g_hold_cur ^ 1];
+                        if (fc >= 2 && g_mid_shown_fc == fc) {
+                            tex = g_interp_gl_tex;
+                        } else if (age + 2 * SDL_NS_PER_MS >= g_real_period_ns / 2) {
+                            IOSurfaceRef mid = frame_interp_get_interpolated(NULL);
+                            GLuint bound = mid ? interp_bind_surface(mid) : 0;
+                            if (bound) {
+                                tex = bound;
+                                g_mid_shown_fc = fc;
+                            }
+                        }
+                    }
+                }
             } else {
                 /* Repeated frame — no Vulkan sync needed. Show the
                  * newest pair's midpoint once it lands; until then the
@@ -1804,8 +1865,28 @@ int main(int argc, char **argv)
     struct xemu_console *scon = &scon_list[0];
     while (!qatomic_read(&qemu_exiting)) {
         poll_events(scon);
+#ifdef __APPLE__
+        uint64_t begin = SDL_GetTicksNS();
+#endif
         gl_render_frame(scon);
+#ifdef __APPLE__
+        // Avoid submitting hundreds of redundant draws per second when
+        // there is no display link. Leave synced swaps to the display.
+        int interval;
+        if (g_interp_initialized && frame_interp_uses_metalfx() &&
+            SDL_GL_GetSwapInterval(&interval) && interval == 0) {
+            uint64_t elapsed = SDL_GetTicksNS() - begin;
+            if (elapsed < SDL_NS_PER_SECOND / 120) {
+                SDL_DelayPrecise(SDL_NS_PER_SECOND / 120 - elapsed);
+            }
+        }
+#endif
     }
+#ifdef __APPLE__
+    if (g_interp_initialized) {
+        interp_display_reset();
+    }
+#endif
     qemu_sem_post(&display_shutdown_sem);
     qemu_thread_join(&thread);
     display_finalize();

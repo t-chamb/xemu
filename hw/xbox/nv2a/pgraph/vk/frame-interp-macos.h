@@ -1,5 +1,5 @@
 /*
- * Frame Interpolation for macOS via VideoToolbox VTFrameProcessor
+ * Frame interpolation for macOS via VideoToolbox or MetalFX
  *
  * Copyright (c) 2025 xemu contributors
  *
@@ -27,12 +27,15 @@
 extern "C" {
 #endif
 
-/* Check if VTFrameRateConversion is supported on this system */
-bool frame_interp_is_available(void);
+/* Prefer MetalFX if requested and supported, otherwise use VideoToolbox. */
+bool frame_interp_is_available(bool prefer_metalfx);
 
 /* Initialize frame interpolation for given dimensions.
  * Returns true on success. */
-bool frame_interp_init(int width, int height);
+bool frame_interp_init(int width, int height, bool prefer_metalfx);
+
+/* Reflect the active backend, including fallback after a MetalFX failure. */
+bool frame_interp_uses_metalfx(void);
 
 /* Tear down frame interpolation resources */
 void frame_interp_finalize(void);
@@ -41,8 +44,8 @@ void frame_interp_finalize(void);
  * (midpoints are never presented above it). Safe to call every frame. */
 void frame_interp_set_display_size(int width, int height);
 
-/* Pin interpolation resolution to the largest ladder rung <= max_dim and
- * disable adaptation; 0 restores adaptive behavior. */
+/* Select an interpolation cap. Zero restores adaptive behavior. Ultra
+ * backs off to High if it persistently misses the presentation deadline. */
 void frame_interp_set_quality_cap(int max_dim);
 
 /* Push a new real frame's IOSurface into the ring buffer */

@@ -25,8 +25,11 @@ specific_ss.add([volk, libglslang, vma, vulkan, spirv_reflect,
 
 if host_os == 'darwin'
 	vk_macos_frameworks = dependency('appleframeworks',
-		modules: ['IOSurface', 'OpenGL', 'VideoToolbox', 'CoreVideo', 'CoreMedia', 'Accelerate'],
+		modules: ['IOSurface', 'OpenGL', 'VideoToolbox', 'CoreVideo', 'CoreMedia', 'Accelerate', 'Metal'],
 		required: true)
+	if objc.has_header('MetalFX/MTLFXFrameInterpolator.h')
+		specific_ss.add(declare_dependency(link_args: ['-weak_framework', 'MetalFX']))
+	endif
 	specific_ss.add([vk_macos_frameworks, files('frame-interp-macos.m',
 		'texrep-ane-macos.m')])
 endif

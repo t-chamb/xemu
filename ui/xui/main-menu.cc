@@ -792,10 +792,14 @@ void MainMenuDisplayView::Draw()
     Toggle("Vertical refresh sync", &g_config.display.window.vsync,
            "Sync to screen vertical refresh to reduce tearing artifacts");
 #if defined(__APPLE__)
-    Toggle("Frame interpolation (Neural Engine)",
+    Toggle("Frame interpolation",
            &g_config.display.window.frame_interpolation,
-           "Generate in-between frames on the Neural Engine (macOS 15.4+)");
+           "Generate intermediate frames with Vulkan on macOS 15.4 or later");
     if (g_config.display.window.frame_interpolation) {
+        Toggle("Use MetalFX (experimental)",
+               &g_config.display.window.frame_interpolation_metalfx,
+               "Use GPU interpolation on supported Macs with macOS 26 or "
+               "later. Falls back to VideoToolbox when unavailable.");
         ChevronCombo(
             "Interpolation quality",
             &g_config.display.window.frame_interpolation_quality,
@@ -803,8 +807,9 @@ void MainMenuDisplayView::Draw()
             "Low (640)\0"
             "Medium (1280)\0"
             "High (1920)\0"
-            "Ultra (2560)\0",
-            "Generated frame resolution; Auto adapts to display and speed");
+            "Ultra (up to 2560)\0",
+            "Auto adapts to display and speed. Ultra falls back to High "
+            "after 30 consecutive missed frames.");
     }
     Toggle("AI texture upscaling (Neural Engine)",
            &g_config.display.texture_pipeline.auto_upscale,
